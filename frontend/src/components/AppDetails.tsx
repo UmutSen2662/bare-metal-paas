@@ -43,6 +43,7 @@ export function AppDetails({ app: initialApp, onDelete, onEdit }: AppDetailsProp
 
   const isRunning = app?.status === "running";
   const isDeploying = app?.status === "deploying";
+  const isError = app?.status === "error";
 
   // 2. Live Logs
   const { data: logsData } = useQuery<{ logs: string }>({
@@ -106,18 +107,29 @@ export function AppDetails({ app: initialApp, onDelete, onEdit }: AppDetailsProp
             <span className={`relative flex h-2 w-2`}>
               {isDeploying ? (
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-forge-500 animate-pulse shadow-[0_0_8px_rgba(249,115,22,0.6)]"></span>
+              ) : isError ? (
+                <>
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-red shadow-[0_0_10px_rgba(239,68,68,0.8)]"></span>
+                </>
               ) : isRunning ? (
                 <>
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-green shadow-[var(--shadow-success)]"></span>
                 </>
               ) : (
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-red shadow-[var(--shadow-error)]"></span>
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-red shadow-[var(--shadow-error)] opacity-50"></span>
               )}
             </span>
             <span
               className={`text-[10px] font-mono font-bold uppercase tracking-widest ${
-                isDeploying ? "text-forge-500" : isRunning ? "text-green" : "text-red"
+                isDeploying
+                  ? "text-forge-500"
+                  : isError
+                    ? "text-red animate-pulse"
+                    : isRunning
+                      ? "text-green"
+                      : "text-red opacity-70"
               }`}
             >
               {app.status}

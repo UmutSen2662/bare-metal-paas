@@ -7,35 +7,42 @@ import requests
 import shlex
 import shutil
 import time
-from database import AppModel, get_apps
+from database import App, get_apps  # pyright: ignore[reportImplicitRelativeImport]
 
 MISE_PATH = shutil.which("mise") or "/usr/local/bin/mise"
 
 
 class LockManager:
+    lock_file: str
+
     def __init__(self, app_name: str):
         self.lock_file = f"/tmp/bmp_deploy_{app_name}.lock"
 
     def acquire(self):
+        pid_str = str(os.getpid())
         if os.path.exists(self.lock_file):
+            try:
+                with open(self.lock_file, "r") as f:
+                    if f.read().strip() == pid_str:
+                        return  # Already locked by this process
+            except Exception:
+                pass
             raise Exception("Deployment already in progress for this app")
-        # Atomic creation not strictly guaranteed by open 'w', but sufficient for this scale
-        # Using 'x' for exclusive creation (fails if exists) is better
         try:
             with open(self.lock_file, "x") as f:
-                f.write(str(os.getpid()))
+                f.write(pid_str)
         except FileExistsError:
-             raise Exception("Deployment already in progress for this app")
+            raise Exception("Deployment already in progress for this app")
 
     def release(self):
         if os.path.exists(self.lock_file):
             os.remove(self.lock_file)
-            
+
     def is_locked(self):
         return os.path.exists(self.lock_file)
 
 
-def run_command(command: str, cwd=None, env=None) -> str:
+def run_command(command: str, cwd: str | None = None, env: dict[str, str] | None = None) -> str:
     try:
         result = subprocess.run(
             command,
@@ -54,11 +61,10 @@ def run_command(command: str, cwd=None, env=None) -> str:
 
 def run_as_user(username: str, command: str, cwd: str) -> str:
     try:
-        pw_record = pwd.getpwnam(username)
+        # Retrieve user to ensure they exist
+        pwd.getpwnam(username)
     except KeyError:
         raise Exception(f"User {username} not found")
-
-    home = pw_record.pw_dir
 
     # Using 'runuser' is robust.
     # We rely on shlex.quote to safely wrap the inner command.
@@ -82,14 +88,14 @@ def create_app_user(name: str, is_static: bool = False):
             run_command(f"useradd -m -d /home/{name} -s /bin/bash {name}")
 
     home_dir = f"/home/{name}"
-    
+
     if is_static:
         run_command(f"chmod 750 {home_dir}")
         # Allow caddy to read files using ACLs (no restart required)
         try:
             # Grant caddy user rx permissions on the home directory
             run_command(f"setfacl -m u:caddy:rx {home_dir}")
-            # Also ensure future files get these permissions (default ACL) if needed, 
+            # Also ensure future files get these permissions (default ACL) if needed,
             # but for now just setting on the dir is the critical part for access.
             # We might need to run this recursively on 'www' later or ensure it propagates.
             # But the critical part is likely the home dir itself blocking access.
@@ -122,7 +128,7 @@ def find_available_port() -> int:
     raise Exception("No available ports found")
 
 
-def clone_or_pull(app: AppModel) -> str:
+def clone_or_pull(app: App) -> str:
     home_dir = f"/home/{app.name}"
     www_path = os.path.join(home_dir, "www")
 
@@ -144,12 +150,16 @@ def clone_or_pull(app: AppModel) -> str:
 
         # Ensure ACLs are correct after pull/clone if static
         if ":static" in (app.language_version or ""):
-             run_command(f"setfacl -R -m u:caddy:rx {www_path}")
+            try:
+                run_command(f"setfacl -R -m u:caddy:rx {www_path}")
+            except Exception as e:
+                print(f"Warning: Failed to set initial ACLs for caddy: {e}")
 
-        return run_as_user(app.name, "git pull", www_path)
+        # Force reset tracked files to avoid merge conflicts from local modifications (e.g., package-lock.json)
+        return run_as_user(app.name, "git reset --hard HEAD && git pull", www_path)
 
 
-def configure_mise(app: AppModel) -> str:
+def configure_mise(app: App) -> str:
     www_path = f"/home/{app.name}/www"
     # mise expects "node 18" not "node@18" in .tool-versions
     # Strip :static suffix if present
@@ -159,7 +169,7 @@ def configure_mise(app: AppModel) -> str:
     return run_as_user(app.name, cmd, www_path)
 
 
-def install_dependencies(app: AppModel) -> str:
+def install_dependencies(app: App) -> str:
     www_path = f"/home/{app.name}/www"
     # mise install uses .tool-versions we just wrote.
     # We must activate mise so that shims/paths are set up, otherwise 'npm' (which calls 'node') fails.
@@ -171,7 +181,7 @@ def install_dependencies(app: AppModel) -> str:
     return out + "\nInstalled: " + ls_out
 
 
-def build_app(app: AppModel) -> str:
+def build_app(app: App) -> str:
     www_path = f"/home/{app.name}/www"
     # We wrap the build command in bash -c so chained commands (&&) run inside the mise environment
     # shlex.quote() is used on the inner command to prevent it from being split incorrectly
@@ -181,6 +191,8 @@ def build_app(app: AppModel) -> str:
     return run_as_user(app.name, cmd, www_path)
 
 
+# FUTURE HARDENING: To prevent apps from consuming all system resources, add limits here.
+# e.g., MemoryMax=512M and CPUQuota=50%
 SERVICE_TEMPLATE = """[Unit]
 Description={name}
 
@@ -197,11 +209,11 @@ WantedBy=multi-user.target
 """
 
 
-def create_systemd_service(app: AppModel) -> str:
+def create_systemd_service(app: App) -> str:
     service_path = f"/etc/systemd/system/{app.name}.service"
-    
+
     clean_version = app.language_version.split(":")[0]
-    
+
     if ":static" in app.language_version:
         # Static App: Just keep the service alive for status checks
         exec_start = "/usr/bin/sleep infinity"
@@ -209,6 +221,8 @@ def create_systemd_service(app: AppModel) -> str:
         # Standard App: Run the server via Mise
         exec_start = f"{MISE_PATH} exec {clean_version} -- {app.start_command}"
 
+    # FUTURE HARDENING: To prevent apps from consuming all system resources, add limits here.
+    # e.g., MemoryMax=512M and CPUQuota=50%
     content = f"""[Unit]
 Description={app.name} {'(Static)' if ':static' in app.language_version else ''}
 
@@ -227,7 +241,11 @@ WantedBy=multi-user.target
     with open(service_path, "w") as f:
         f.write(content)
 
-    cmds = ["systemctl daemon-reload", f"systemctl enable {app.name}.service", f"systemctl restart {app.name}.service"]
+    cmds = [
+        "systemctl daemon-reload",
+        f"systemctl enable {app.name}.service",
+        f"systemctl restart {app.name}.service",
+    ]
 
     logs = ""
     for cmd in cmds:
@@ -256,9 +274,13 @@ def get_service_status(name: str) -> str:
     """
     Returns 'running' if the systemd service is active, 'stopped' otherwise.
     Returns 'deploying' if the lock file exists.
+    Returns 'error' if the deployment failed.
     """
     if LockManager(name).is_locked():
         return "deploying"
+
+    if os.path.exists(f"/tmp/bmp_deploy_error_{name}"):
+        return "error"
 
     service_name = f"{name}.service"
     try:
@@ -268,7 +290,7 @@ def get_service_status(name: str) -> str:
             ["systemctl", "is-active", service_name],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
         )
         if result.returncode == 0:
             return "running"
@@ -279,13 +301,9 @@ def get_service_status(name: str) -> str:
 
 def update_caddy_config():
     apps = get_apps()
-    
+
     # Start with global options
-    caddyfile_lines = [
-        "{",
-        "    debug",
-        "}"
-    ]
+    caddyfile_lines = ["{", "    debug", "}"]
 
     # 1. Add Dashboard Route (if configured)
     dashboard_domain = os.getenv("DASHBOARD_DOMAIN")
@@ -294,7 +312,7 @@ def update_caddy_config():
 
     if dashboard_domain:
         caddyfile_lines.append(f"{dashboard_domain} {{")
-        
+
         # Add Basic Auth if configured
         if admin_user and admin_pass_hash:
             caddyfile_lines.append("    @secure {")
@@ -311,14 +329,14 @@ def update_caddy_config():
     for app in apps:
         if not app.domain:
             continue
-            
+
         # Check status: Only serve if running or deploying (to keep old config during deploy)
         status = get_service_status(app.name)
         if status == "stopped":
             continue
 
         caddyfile_lines.append(f"{app.domain} {{")
-        
+
         if app.language_version and ":static" in app.language_version:
             # Static Site Config
             # app.start_command acts as the relative path to dist/build folder
@@ -330,7 +348,7 @@ def update_caddy_config():
         elif app.port:
             # Standard Reverse Proxy
             caddyfile_lines.append(f"    reverse_proxy localhost:{app.port}")
-            
+
         caddyfile_lines.append("}")
 
     caddyfile_content = "\n".join(caddyfile_lines)
@@ -339,12 +357,12 @@ def update_caddy_config():
     for attempt in range(max_retries):
         try:
             resp = requests.post(
-                "http://localhost:2019/load", 
+                "http://localhost:2019/load",
                 headers={"Content-Type": "text/caddyfile"},
-                data=caddyfile_content
+                data=caddyfile_content,
             )
             resp.raise_for_status()
-            return # Success!
+            return  # Success!
         except Exception as e:
             if attempt < max_retries - 1:
                 print(f"Failed to update Caddy (attempt {attempt+1}/{max_retries}): {e}. Retrying in 1s...")
@@ -353,46 +371,66 @@ def update_caddy_config():
                 raise Exception(f"Failed to update Caddy after {max_retries} attempts: {e}")
 
 
-def redeploy_app(app: AppModel) -> str:
+def redeploy_app(app: App) -> str:
     """
     Orchestrates a full redeploy: Pull -> Config -> Install -> Build -> Restart Service
     """
     lock = LockManager(app.name)
     lock.acquire()
-    
+
+    log_file = f"/tmp/bmp_deploy_logs_{app.name}.log"
+    error_file = f"/tmp/bmp_deploy_error_{app.name}"
+
+    # Clear previous logs and errors
+    with open(log_file, "w") as f:
+        f.write(f"Starting redeploy for {app.name}...\n")
+    if os.path.exists(error_file):
+        os.remove(error_file)
+
+    def log(msg: str):
+        with open(log_file, "a") as f:
+            # Ensure msg ends with a newline if it's a command output
+            if not msg.endswith("\n"):
+                msg += "\n"
+            f.write(msg)
+
     try:
-        logs = f"Starting redeploy for {app.name}...\n"
-        
         # 0. Ensure User & Permissions (Self-healing)
         is_static = ":static" in (app.language_version or "")
         create_app_user(app.name, is_static)
-        logs += f"User {app.name} ensured.\n"
+        log(f"User {app.name} ensured.\n")
 
         # 1. Clone/Pull
-        logs += clone_or_pull(app)
-        
+        log(clone_or_pull(app))
+
         # 2. Mise Config
-        logs += configure_mise(app)
-        
+        log(configure_mise(app))
+
         # 3. Install Dependencies
-        logs += install_dependencies(app)
-        
+        log(install_dependencies(app))
+
         # 4. Build
-        logs += build_app(app)
-        
+        log(build_app(app))
+
         # 5. Ensure permissions for static files (so Caddy can read them)
         if is_static:
-            logs += "Setting permissions for static files...\n"
+            log("Setting permissions for static files...\n")
             try:
                 # Grant caddy user rx permissions recursively on the www directory
                 run_command(f"setfacl -R -m u:caddy:rx /home/{app.name}/www")
             except Exception as e:
-                logs += f"Warning: Failed to set ACLs for caddy: {e}\n"
+                log(f"Warning: Failed to set ACLs for caddy: {e}\n")
 
         # 6. Service (Systemd) - this restarts the service
-        logs += create_systemd_service(app)
-        
-        return logs
+        log(create_systemd_service(app))
+
+        with open(log_file, "r") as f:
+            return f.read()
+    except Exception as e:
+        with open(error_file, "w") as f:
+            f.write(str(e))
+        log(f"\nDeployment failed: {e}\n")
+        raise
     finally:
         lock.release()
 

@@ -15,6 +15,7 @@ export function AppCard({ app, onClick }: AppCardProps) {
   const appUrl = `http://${app.domain}`;
   const isRunning = app.status === "running";
   const isDeploying = app.status === "deploying";
+  const isError = app.status === "error";
   const queryClient = useQueryClient();
   const [isLoading, setIsLoading] = useState<string | null>(null);
 
@@ -46,6 +47,7 @@ export function AppCard({ app, onClick }: AppCardProps) {
         "border-iron-800 bg-iron-900",
         "flex flex-col p-0 gap-0",
         isDeploying && "opacity-80 border-forge-500/30",
+        isError && "border-red/40 bg-red/5",
       )}
     >
       {/* Header */}
@@ -70,13 +72,18 @@ export function AppCard({ app, onClick }: AppCardProps) {
           <span className="relative flex h-2.5 w-2.5">
             {isDeploying ? (
               <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-forge-500 animate-pulse shadow-[0_0_10px_rgba(249,115,22,0.5)]"></span>
+            ) : isError ? (
+              <>
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red shadow-[0_0_10px_rgba(239,68,68,0.8)]"></span>
+              </>
             ) : isRunning ? (
               <>
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-green shadow-[var(--shadow-success)]"></span>
               </>
             ) : (
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red shadow-[var(--shadow-error)]"></span>
+              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red shadow-[var(--shadow-error)] opacity-50"></span>
             )}
           </span>
         </div>

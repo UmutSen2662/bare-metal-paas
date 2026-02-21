@@ -1,0 +1,8 @@
+{
+  "reportUnusedCallResult": false,
+  "reportExplicitAny": false,
+  "reportAny": false,
+  "reportUnannotatedClassAttribute": false,
+  "venvPath": "backend",
+  "venv": "venv"
+}

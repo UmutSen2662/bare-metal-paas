@@ -1,10 +1,11 @@
-from fastapi import FastAPI, HTTPException, status, BackgroundTasks
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from typing import Any
+from pydantic import BaseModel, ConfigDict, Field
+import system_ops  # pyright: ignore[reportImplicitRelativeImport]
+import database  # pyright: ignore[reportImplicitRelativeImport]
 import uvicorn
-import database
-import system_ops
 import traceback
 import os
 import psutil
@@ -14,21 +15,21 @@ from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI):  # pyright: ignore[reportUnusedParameter]
     # Startup logic
     database.init_db()
     if os.geteuid() != 0:
         print("WARNING: Not running as root. System operations (useradd, systemd) will fail.")
     if not shutil.which("mise") and not os.path.exists("/usr/local/bin/mise"):
         print("WARNING: Mise not found in PATH or at /usr/local/bin/mise. Deployments will fail.")
-    
+
     # Sync Caddy Config on Startup
     try:
         system_ops.update_caddy_config()
         print("Caddy configuration synced successfully.")
     except Exception as e:
         print(f"WARNING: Failed to sync Caddy on startup (is Caddy running?): {e}")
-        
+
     yield
 
 
@@ -44,7 +45,7 @@ def get_base_domain():
 
 
 class DeployRequest(BaseModel):
-    name: str
+    name: str = Field(pattern=r"^[a-z0-9-]+$")
     repo_url: str
     domain: str
     build_command: str
@@ -52,185 +53,277 @@ class DeployRequest(BaseModel):
     language_version: str
 
 
+class ConfigUpdate(BaseModel):
+    base_domain: str | None = None
+
+
+class ConfigResponse(BaseModel):
+    base_domain: str | None
+
+
+class AppImportData(BaseModel):
+    model_config = ConfigDict(extra="ignore")  # Ignore extra fields like id or port during import
+    id: int | None = None
+    name: str
+    repo_url: str
+    domain: str
+    port: int | None = None
+    build_command: str
+    start_command: str
+    language_version: str
+    deploy_token: str | None = None
+
+
+class ExportConfig(BaseModel):
+    version: str
+    base_domain: str | None
+    apps: list[dict[str, Any]]  # We allow dict here because model_dump() returns a dict, but we could be stricter
+
+
+class ValidateResponse(BaseModel):
+    message: str
+    app_count: int
+
+
+class ImportRequest(BaseModel):
+    version: str
+    base_domain: str | None = None
+    apps: list[AppImportData] = []
+
+
+class MemoryStats(BaseModel):
+    total: int
+    available: int
+    percent: float
+
+
+class DiskStats(BaseModel):
+    total: int
+    free: int
+    percent: float
+
+
+class SystemStatsResponse(BaseModel):
+    cpu_percent: float
+    memory: MemoryStats
+    disk: DiskStats
+
+
+class StandardResponse(BaseModel):
+    message: str
+
+
+class DeployResponse(BaseModel):
+    message: str
+    app_url: str
+    logs: str
+
+
+class WebhookResponse(BaseModel):
+    message: str
+    app: str
+    logs: str
+
+
+class LogsResponse(BaseModel):
+    logs: str
+
+
 @app.get("/api/apps")
-def get_apps():
+def get_apps() -> list[database.AppRead]:
     try:
         apps = database.get_apps()
+        result: list[database.AppRead] = []
         for app in apps:
-            app.status = system_ops.get_service_status(app.name)
-        return apps
+            app_read = database.AppRead.model_validate(app)
+            app_read.status = system_ops.get_service_status(app.name)
+            result.append(app_read)
+        return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/config")
-def get_config():
-    return {"base_domain": get_base_domain()}
+def get_config() -> ConfigResponse:
+    return ConfigResponse(base_domain=get_base_domain())
 
 
 @app.post("/api/config")
-def post_config(config: dict):
-    if "base_domain" in config:
-        database.set_setting("base_domain", config["base_domain"])
+def post_config(config: ConfigUpdate) -> StandardResponse:
+    if config.base_domain is not None:
+        database.set_setting("base_domain", config.base_domain)
         # Update Caddy because base domain changed
         try:
             system_ops.update_caddy_config()
         except Exception as e:
             print(f"Warning: Failed to update Caddy after domain change: {e}")
-    return {"message": "Config updated"}
+    return StandardResponse(message="Config updated")
 
 
 @app.get("/api/export")
-def export_config():
+def export_config() -> ExportConfig:
     try:
         apps = database.get_apps()
-        return {
-            "version": "1.0",
-            "base_domain": get_base_domain(),
-            "apps": [app.dict() for app in apps]
-        }
+        return ExportConfig(
+            version="1.0",
+            base_domain=get_base_domain(),
+            apps=[app.model_dump() for app in apps],
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/validate-config")
-def validate_config(config: dict):
-    if config.get("version") != "1.0":
+def validate_config(config: ImportRequest) -> ValidateResponse:
+    if config.version != "1.0":
         raise HTTPException(status_code=400, detail="Unsupported configuration version")
-    
-    if not isinstance(config.get("apps"), list):
-         raise HTTPException(status_code=400, detail="Invalid apps list")
 
-    return {"message": "Configuration is valid", "app_count": len(config.get("apps", []))}
+    return ValidateResponse(
+        message="Configuration is valid",
+        app_count=len(config.apps),
+    )
 
 
-def redeploy_all_apps(apps_data: list):
+def redeploy_all_apps(apps_data: list[AppImportData]) -> None:
     print(f"Starting background redeploy for {len(apps_data)} apps...")
     for app_data in apps_data:
         try:
-            # We need to fetch the full object again to be safe or construct it
-            app_name = app_data.get("name")
+            app_name = app_data.name
             print(f"Redeploying {app_name}...")
-            
+
             # Get fresh model from DB
             app_model = database.get_app_by_name(app_name)
-            
+
             if app_model:
-                system_ops.redeploy_app(app_model)
+                _ = system_ops.redeploy_app(app_model)
                 print(f"Successfully redeployed {app_name}")
             else:
                 print(f"Skipping {app_name}, not found in DB")
-                
+
         except Exception as e:
-            print(f"Failed to redeploy {app_data.get('name')}: {e}")
+            print(f"Failed to redeploy {app_data.name}: {e}")
             traceback.print_exc()
     print("Background redeployment complete.")
 
 
 @app.post("/api/import")
-def import_config(config: dict, background_tasks: BackgroundTasks, redeploy: bool = False):
+def import_config(config: ImportRequest, background_tasks: BackgroundTasks, redeploy: bool = False) -> StandardResponse:
     try:
-        if config.get("version") != "1.0":
+        if config.version != "1.0":
             raise HTTPException(status_code=400, detail="Unsupported configuration version")
-        
-        if "base_domain" in config:
-            database.set_setting("base_domain", config["base_domain"])
-        
-        apps = config.get("apps", [])
+
+        if config.base_domain is not None:
+            database.set_setting("base_domain", config.base_domain)
+
+        apps = config.apps
         for app_data in apps:
-            # 1. ID: Ignore imported ID to avoid primary key conflicts
-            app_data.pop("id", None)
-            
-            # 2. Port: Ignore imported port to avoid collisions on this system
-            app_data.pop("port", None)
-            
+            # Create a mutable dictionary from the Pydantic model for easier manipulation
+            app_dict = app_data.model_dump()
+
             # Check if app exists to decide on port strategy
-            existing_app = database.get_app_by_name(app_data["name"])
-            
+            existing_app = database.get_app_by_name(app_data.name)
+
             if not existing_app:
                 # New App: Must assign a fresh, available port on THIS system
-                app_data["port"] = system_ops.find_available_port()
-                # Note: If existing_app is True, we leave port as None. 
-                # database.upsert_app handles None by preserving the existing DB value.
+                app_dict["port"] = system_ops.find_available_port()
+            # Note: If existing_app is True, we leave app_dict["port"] as its original value (which could be None
+            # if not specified in the import data, or the existing port if it was part of the import data).
+            # database.upsert_app handles None by preserving the existing DB value if the app exists.
 
             # 3. Token: We allow the imported token to overwrite (or set) the DB value.
             # This ensures GitHub webhooks linked to this config continue working.
-            
-            app = database.AppModel(**app_data)
-            database.upsert_app(app)
-        
+
+            app_model = database.App(
+                name=str(app_dict["name"]),
+                repo_url=str(app_dict["repo_url"]),
+                domain=str(app_dict["domain"]),
+                port=int(str(app_dict["port"])) if app_dict.get("port") is not None else None,
+                build_command=str(app_dict["build_command"]),
+                start_command=str(app_dict["start_command"]),
+                language_version=str(app_dict["language_version"]),
+                deploy_token=str(app_dict["deploy_token"]) if app_dict.get("deploy_token") is not None else None,
+            )
+            database.upsert_app(app_model)
+
         try:
             system_ops.update_caddy_config()
         except Exception as e:
             print(f"Warning: Failed to update Caddy after import: {e}")
-        
+
         msg = f"Successfully imported {len(apps)} apps."
-        
+
         if redeploy and len(apps) > 0:
             background_tasks.add_task(redeploy_all_apps, apps)
             msg += " Redeployment started in background."
         else:
             msg += " Please redeploy them to ensure they are fully set up."
-            
-        return {"message": msg}
+
+        return StandardResponse(message=msg)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/system-stats")
-def get_system_stats():
+def get_system_stats() -> SystemStatsResponse:
     try:
         cpu_percent = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
-        disk = psutil.disk_usage('/')
-        
-        return {
-            "cpu_percent": cpu_percent,
-            "memory": {
-                "total": mem.total,
-                "available": mem.available,
-                "percent": mem.percent
-            },
-            "disk": {
-                "total": disk.total,
-                "free": disk.free,
-                "percent": disk.percent
-            }
-        }
+        disk = psutil.disk_usage("/")
+
+        return SystemStatsResponse(
+            cpu_percent=float(cpu_percent),
+            memory=MemoryStats(
+                total=int(float(mem.total)),  # extra cast to satisfy Pyright
+                available=int(float(mem.available)),
+                percent=float(mem.percent),
+            ),
+            disk=DiskStats(total=int(float(disk.total)), free=int(float(disk.free)), percent=float(disk.percent)),
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/apps/{name}")
-def get_app(name: str):
+def get_app(name: str) -> database.AppRead:
     app = database.get_app_by_name(name)
     if not app:
         raise HTTPException(status_code=404, detail="App not found")
-    
-    app.status = system_ops.get_service_status(app.name)
-    return app
+
+    app_read = database.AppRead.model_validate(app)
+    app_read.status = system_ops.get_service_status(app.name)
+    return app_read
 
 
 @app.get("/api/apps/{name}/logs")
-def get_app_logs(name: str):
+def get_app_logs(name: str) -> LogsResponse:
     # Security check: ensure app exists to prevent arbitrary service queries
     if not database.get_app_by_name(name):
         raise HTTPException(status_code=404, detail="App not found")
 
+    status = system_ops.get_service_status(name)
+
     try:
+        # If the app is deploying or errored, show the build logs instead of systemd logs
+        if status in ("deploying", "error"):
+            log_file = f"/tmp/bmp_deploy_logs_{name}.log"
+            if os.path.exists(log_file):
+                with open(log_file, "r") as f:
+                    return LogsResponse(logs=f.read())
+            return LogsResponse(logs="Deploying... Logs not yet available.")
+
         # Fetch last 100 lines of logs from journalctl
         # -u: unit name
         # -n: number of lines
         # --no-pager: raw output
         cmd = ["journalctl", "-u", f"{name}.service", "-n", "100", "--no-pager"]
         result = subprocess.run(cmd, capture_output=True, text=True)
-        return {"logs": result.stdout + result.stderr}
+        return LogsResponse(logs=result.stdout + result.stderr)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.delete("/api/apps/{name}")
-def delete_app(name: str):
+def delete_app(name: str) -> StandardResponse:
     try:
         # 1. Remove Systemd Service
         try:
@@ -253,7 +346,7 @@ def delete_app(name: str):
         except Exception as e:
             print(f"Warning: Failed to update Caddy after delete: {e}")
 
-        return {"message": "App deleted successfully"}
+        return StandardResponse(message="App deleted successfully")
     except HTTPException:
         raise
     except Exception as e:
@@ -261,32 +354,49 @@ def delete_app(name: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def background_deploy(app_name: str):
+    try:
+        app_model = database.get_app_by_name(app_name)
+        if not app_model:
+            print(f"App {app_name} not found in DB for background deploy")
+            return
+
+        logs = system_ops.redeploy_app(app_model)
+        system_ops.update_caddy_config()
+        print(f"Background deploy success for {app_name}:\n{logs}")
+    except Exception as deploy_error:
+        traceback.print_exc()
+        print(f"Deployment failed in background for {app_name}: {deploy_error}")
+        # Note: redeploy_app natively creates the error flag file now.
+        # We no longer delete the app, so the user can see the error status and read the build logs.
+
+
 @app.post("/api/deploy")
-def deploy(req: DeployRequest):
+def deploy(req: DeployRequest, background_tasks: BackgroundTasks) -> DeployResponse:
     # 0. Domain Conflict Check
     existing_domain_owner = database.get_app_by_domain(req.domain)
     if existing_domain_owner and existing_domain_owner.name != req.name:
         raise HTTPException(
-            status_code=409, 
-            detail=f"Domain '{req.domain}' is already in use by application '{existing_domain_owner.name}'"
+            status_code=409,
+            detail=f"Domain '{req.domain}' is already in use by application '{existing_domain_owner.name}'",
         )
 
-    logs = ""
-    is_new_app = False
     try:
         # 1. DB: Save or Update app
         existing_app = database.get_app_by_name(req.name)
 
         if existing_app:
             app_model = existing_app
-            
+
             # Check if language version changed
             if app_model.language_version != req.language_version:
-                logs += f"Language version changed from {app_model.language_version} to {req.language_version}. Wiping directory for clean slate...\n"
+                print(
+                    f"Language version changed from {app_model.language_version} to {req.language_version}. Wiping directory for clean slate..."
+                )
                 try:
                     system_ops.run_command(f"rm -rf /home/{app_model.name}/www")
                 except Exception as e:
-                    logs += f"Warning: Failed to wipe directory: {e}\n"
+                    print(f"Warning: Failed to wipe directory: {e}")
 
             app_model.repo_url = req.repo_url
             app_model.domain = req.domain
@@ -295,9 +405,8 @@ def deploy(req: DeployRequest):
             app_model.language_version = req.language_version
             # Port remains same
         else:
-            is_new_app = True
             port = system_ops.find_available_port()
-            app_model = database.AppModel(
+            app_model = database.App(
                 name=req.name,
                 repo_url=req.repo_url,
                 domain=req.domain,
@@ -309,135 +418,79 @@ def deploy(req: DeployRequest):
 
         database.upsert_app(app_model)
 
-        # 2. User
-        try:
-            is_static = ":static" in (app_model.language_version or "")
-            system_ops.create_app_user(app_model.name, is_static)
-            logs += f"User {app_model.name} ensured.\n"
-        except Exception as e:
-            raise Exception(f"Failed to create user: {e}")
+        # Acquire lock eagerly so the frontend instantly sees "deploying" status
+        system_ops.LockManager(app_model.name).acquire()
 
-        # 3. Clone/Pull
-        try:
-            out = system_ops.clone_or_pull(app_model)
-            logs += out
-        except Exception as e:
-            raise Exception(str(e))
+        # Add background task for deployment (includes clone, build, service config)
+        background_tasks.add_task(background_deploy, app_model.name)
 
-        # 4. Mise Config
-        try:
-            out = system_ops.configure_mise(app_model)
-            logs += out
-        except Exception as e:
-            raise Exception(str(e))
-
-        # 4.5 Install Dependencies
-        try:
-            out = system_ops.install_dependencies(app_model)
-            logs += out
-        except Exception as e:
-            raise Exception(str(e))
-
-        # 5. Build
-        try:
-            out = system_ops.build_app(app_model)
-            logs += out
-        except Exception as e:
-            raise Exception(str(e))
-
-        # 5.5 Ensure permissions for static files
-        if is_static:
-            logs += "Setting permissions for static files...\n"
-            try:
-                system_ops.run_command(f"setfacl -R -m u:caddy:rx /home/{app_model.name}/www")
-            except Exception as e:
-                logs += f"Warning: Failed to set ACLs for caddy: {e}\n"
-
-        # 6. Service (Systemd)
-        try:
-            out = system_ops.create_systemd_service(app_model)
-            logs += out
-        except Exception as e:
-            raise Exception(str(e))
-
-        # 7. Caddy
-        try:
-            system_ops.update_caddy_config()
-            logs += "Caddy config updated.\n"
-        except Exception as e:
-            raise Exception(str(e))
-
-        return {"message": "Deployed successfully", "app_url": f"http://{app_model.domain}", "logs": logs}
+        return DeployResponse(
+            message="Deployment started in background",
+            app_url=f"http://{app_model.domain}",
+            logs="Deployment logs will be available shortly via the logs endpoint.",
+        )
 
     except Exception as e:
         traceback.print_exc()
-        if is_new_app:
-            logs += f"\nDeployment failed. Rolling back new app {req.name}...\n"
-            try:
-                system_ops.remove_systemd_service(req.name)
-                system_ops.remove_app_user(req.name)
-                database.delete_app(req.name)
-                system_ops.update_caddy_config()
-                logs += "Rollback successful: User, Service, and DB entry removed.\n"
-            except Exception as rollback_e:
-                logs += f"Rollback CRITICAL FAILURE: {rollback_e}\n"
-
-        return JSONResponse(status_code=500, content={"detail": str(e), "logs": logs})
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/apps/{name}/redeploy")
-def redeploy_app_endpoint(name: str):
+def redeploy_app_endpoint(name: str, background_tasks: BackgroundTasks) -> DeployResponse:
     app_model = database.get_app_by_name(name)
     if not app_model:
         raise HTTPException(status_code=404, detail="App not found")
 
     try:
-        logs = system_ops.redeploy_app(app_model)
-        return {"message": "Redeployed successfully", "logs": logs}
+        system_ops.LockManager(app_model.name).acquire()
+        background_tasks.add_task(background_deploy, app_model.name)
+        return DeployResponse(
+            message="Redeploy started in background",
+            app_url=f"http://{app_model.domain}",
+            logs="Redeployment logs will be available shortly via the logs endpoint.",
+        )
     except Exception as e:
-        traceback.print_exc()
-        return JSONResponse(status_code=500, content={"detail": str(e)})
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/apps/{name}/start")
-def start_app_endpoint(name: str):
+def start_app_endpoint(name: str) -> StandardResponse:
     if not database.get_app_by_name(name):
         raise HTTPException(status_code=404, detail="App not found")
-    
+
     try:
         system_ops.start_service(name)
         system_ops.update_caddy_config()
-        return {"message": "Service started"}
+        return StandardResponse(message="Service started")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/apps/{name}/stop")
-def stop_app_endpoint(name: str):
+def stop_app_endpoint(name: str) -> StandardResponse:
     if not database.get_app_by_name(name):
         raise HTTPException(status_code=404, detail="App not found")
-    
+
     try:
         system_ops.stop_service(name)
         system_ops.update_caddy_config()
-        return {"message": "Service stopped"}
+        return StandardResponse(message="Service stopped")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/hooks/{token}")
-def webhook_deploy(token: str):
+def webhook_deploy(token: str, background_tasks: BackgroundTasks) -> WebhookResponse:
     app_model = database.get_app_by_token(token)
     if not app_model:
         raise HTTPException(status_code=404, detail="Invalid token")
 
-    try:
-        logs = system_ops.redeploy_app(app_model)
-        return {"message": "Redeployed successfully", "app": app_model.name, "logs": logs}
-
-    except Exception as e:
-        traceback.print_exc()
-        return JSONResponse(status_code=500, content={"detail": str(e)})
+    background_tasks.add_task(background_deploy, app_model.name)
+    return WebhookResponse(
+        message="Redeployment started in background",
+        app=app_model.name,
+        logs="Redeployment logs will be available shortly via the logs endpoint.",
+    )
 
 
 # --- Frontend Serving (Must be last) ---
@@ -445,7 +498,11 @@ frontend_path = os.path.join(os.path.dirname(__file__), "../frontend/dist")
 
 if os.path.exists(frontend_path):
     # Mount assets (JS/CSS)
-    app.mount("/assets", StaticFiles(directory=os.path.join(frontend_path, "assets")), name="assets")
+    app.mount(
+        "/assets",
+        StaticFiles(directory=os.path.join(frontend_path, "assets")),
+        name="assets",
+    )
 
     # Serve index.html for all other routes (SPA support)
     @app.get("/{full_path:path}")
@@ -453,13 +510,14 @@ if os.path.exists(frontend_path):
         # Allow API routes to pass through if they weren't caught above
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
-            
+
         # Check if the requested file exists in the frontend_path
         file_path = os.path.join(frontend_path, full_path)
         if os.path.isfile(file_path):
             return FileResponse(file_path)
-            
+
         return FileResponse(os.path.join(frontend_path, "index.html"))
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=1323)
