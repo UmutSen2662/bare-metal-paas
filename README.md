@@ -6,13 +6,19 @@
 
 ## 📖 What is this?
 
-Bare Metal PaaS (BMP) is a tool that turns a standard Linux server (Ubuntu/Debian) into a fully automated application platform. It combines a **Python backend** (to manage system processes) with a modern **React Dashboard** (to manage your apps).
+Bare Metal PaaS (BMP) is a tool that turns a standard Linux server (Ubuntu/Debian) into a fully automated application platform. It combines a **Python (FastAPI) backend** (to manage system processes and data via SQLModel) with a modern **React Dashboard** (to manage your apps).
 
 **Why use this?**
 
 - **You want simplicity**: No Docker, no Kubernetes, just native Linux processes.
 - **You want performance**: Apps run directly on the hardware with zero container overhead.
 - **You want control**: Every app gets its own system user, systemd service, and reverse proxy config automatically.
+
+## 🏗️ Architecture
+
+- **Backend**: Python-based orchestration (FastAPI, SQLModel, SQLite) managing native Linux tools (`systemctl`, `useradd`, `journalctl`, `caddy`).
+- **Frontend**: React-based Single Page Application dashboard.
+- **Management CLI**: Unified `Makefile` pointing to a `manage.py` script for easy install, update, and dev setups.
 
 ---
 
@@ -38,25 +44,24 @@ cd bare-metal-paas
 sudo chown -R $USER:$USER .
 
 # 3. Run the installer
-chmod +x install.sh
-sudo ./install.sh
+make install
 ```
+
+The installer will prompt you for your base domain, dashboard domain, and admin password. It automatically installs dependencies, sets up Caddy, generates password hashes, and configures the `bare-metal-paas` systemd service.
 
 ### Running the Platform
 
-BMP consists of two parts: the backend API and the frontend dashboard.
+In production, `make install` handles setting up the background service for both backend and frontend serving.
+
+**Development / Manual Start:**
+
+If you are developing or simply want to run the platform manually without the systemd service:
 
 **1. Start the Backend:**
 
 ```bash
-# Export required environment variables
-export BASE_DOMAIN="your-server.com" # Apps will be subdomains (e.g., myapp.your-server.com)
-export DASHBOARD_DOMAIN="dashboard.your-server.com"
-export ADMIN_USER="admin"
-export ADMIN_PASSWORD_HASH="..." # Generate with: caddy hash-password --plaintext 'secret'
-
-# Run the orchestration server
-sudo -E python3 main.py
+# Automatically sets up the virtual environment and starts the FastAPI server
+make dev
 ```
 
 **2. Start the Dashboard:**
@@ -67,7 +72,14 @@ npm install
 npm run dev
 ```
 
-_Note: In production, `install.sh` sets up systemd services to run these automatically._
+### Updating the Platform
+
+To pull the latest code, update dependencies, build the dashboard, and restart the service smoothly:
+
+```bash
+make update
+```
+
 
 ---
 
