@@ -1,17 +1,26 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+import os
+import shutil
+import subprocess
+import threading
+import traceback
+from contextlib import asynccontextmanager
+from typing import Any
+
+import database  # pyright: ignore[reportImplicitRelativeImport]
+import psutil
+import system_ops  # pyright: ignore[reportImplicitRelativeImport]
+import uvicorn
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
-import system_ops  # pyright: ignore[reportImplicitRelativeImport]
-import database  # pyright: ignore[reportImplicitRelativeImport]
-import uvicorn
-import traceback
-import os
-import psutil
-import subprocess
-import shutil
-from contextlib import asynccontextmanager
+from validation import (  # pyright: ignore[reportImplicitRelativeImport]
+    APP_NAME_PATTERN,
+    COMMAND_PATTERN,
+    DOMAIN_PATTERN,
+    LANGUAGE_VERSION_PATTERN,
+    REPO_URL_PATTERN,
+)
 
 
 @asynccontextmanager
@@ -45,16 +54,16 @@ def get_base_domain():
 
 
 class DeployRequest(BaseModel):
-    name: str = Field(pattern=r"^[a-z0-9-]+$")
-    repo_url: str
-    domain: str
-    build_command: str
-    start_command: str
-    language_version: str
+    name: str = Field(pattern=APP_NAME_PATTERN)
+    repo_url: str = Field(pattern=REPO_URL_PATTERN)
+    domain: str = Field(pattern=DOMAIN_PATTERN)
+    build_command: str = Field(pattern=COMMAND_PATTERN)
+    start_command: str = Field(pattern=COMMAND_PATTERN)
+    language_version: str = Field(pattern=LANGUAGE_VERSION_PATTERN)
 
 
 class ConfigUpdate(BaseModel):
-    base_domain: str | None = None
+    base_domain: str | None = Field(default=None, pattern=DOMAIN_PATTERN)
 
 
 class ConfigResponse(BaseModel):
@@ -64,13 +73,13 @@ class ConfigResponse(BaseModel):
 class AppImportData(BaseModel):
     model_config = ConfigDict(extra="ignore")  # Ignore extra fields like id or port during import
     id: int | None = None
-    name: str
-    repo_url: str
-    domain: str
+    name: str = Field(pattern=APP_NAME_PATTERN)
+    repo_url: str = Field(pattern=REPO_URL_PATTERN)
+    domain: str = Field(pattern=DOMAIN_PATTERN)
     port: int | None = None
-    build_command: str
-    start_command: str
-    language_version: str
+    build_command: str = Field(pattern=COMMAND_PATTERN)
+    start_command: str = Field(pattern=COMMAND_PATTERN)
+    language_version: str = Field(pattern=LANGUAGE_VERSION_PATTERN)
     deploy_token: str | None = None
 
 
@@ -87,7 +96,7 @@ class ValidateResponse(BaseModel):
 
 class ImportRequest(BaseModel):
     version: str
-    base_domain: str | None = None
+    base_domain: str | None = Field(default=None, pattern=DOMAIN_PATTERN)
     apps: list[AppImportData] = []
 
 
@@ -259,6 +268,8 @@ def import_config(config: ImportRequest, background_tasks: BackgroundTasks, rede
             msg += " Please redeploy them to ensure they are fully set up."
 
         return StandardResponse(message=msg)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -305,7 +316,7 @@ def get_app_logs(name: str) -> LogsResponse:
     try:
         # If the app is deploying or errored, show the build logs instead of systemd logs
         if status in ("deploying", "error"):
-            log_file = f"/tmp/bmp_deploy_logs_{name}.log"
+            log_file = system_ops.deploy_log_path(name)
             if os.path.exists(log_file):
                 with open(log_file, "r") as f:
                     return LogsResponse(logs=f.read())
@@ -354,10 +365,24 @@ def delete_app(name: str) -> StandardResponse:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_inflight: set[str] = set()
+_inflight_lock = threading.Lock()
+
+
 def background_deploy(app_name: str):
+    # Deploys run as background tasks inside this process, so the PID lock in
+    # system_ops is re-entrant and cannot serialise them. Guard duplicates here.
+    with _inflight_lock:
+        if app_name in _inflight:
+            print(f"Deployment already running for {app_name}; ignoring duplicate")
+            return
+        _inflight.add(app_name)
+
     try:
         app_model = database.get_app_by_name(app_name)
         if not app_model:
+            # The endpoint may have acquired the lock eagerly before queueing us.
+            system_ops.LockManager(app_name).release()
             print(f"App {app_name} not found in DB for background deploy")
             return
 
@@ -369,6 +394,9 @@ def background_deploy(app_name: str):
         print(f"Deployment failed in background for {app_name}: {deploy_error}")
         # Note: redeploy_app natively creates the error flag file now.
         # We no longer delete the app, so the user can see the error status and read the build logs.
+    finally:
+        with _inflight_lock:
+            _inflight.discard(app_name)
 
 
 @app.post("/api/deploy")

@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Deliberately small: syntax errors, pyflakes, and import order. This is a
+# finished project, not a style-refactor target.
+select = ["E4", "E7", "E9", "F", "I"]

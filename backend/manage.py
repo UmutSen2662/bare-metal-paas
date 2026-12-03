@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-import os
-import sys
-import subprocess
 import argparse
-import shutil
 import getpass
+import os
+import shutil
+import subprocess
+import sys
 
 # ANSI Colors
 BLUE = "\033[0;34m"
@@ -45,7 +45,7 @@ def install() -> None:
     log("=== BareMetal PaaS Installer ===")
 
     # 1. Configuration
-    base_domain = input(f"Enter Base Domain (e.g. paas.example.com): ").strip()
+    base_domain = input("Enter Base Domain (e.g. paas.example.com): ").strip()
     if not base_domain:
         log("Base Domain is required.", RED)
         sys.exit(1)

@@ -1,8 +1,9 @@
-from sqlmodel import SQLModel, Field, Session, create_engine, select
-import uuid
 import os
+import uuid
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "paas.db")
+from sqlmodel import Field, Session, SQLModel, create_engine, select
+
+DB_PATH = os.getenv("BMP_DB_PATH", os.path.join(os.path.dirname(__file__), "paas.db"))
 DATABASE_URL = f"sqlite:///{DB_PATH}"
 
 engine = create_engine(DATABASE_URL, echo=False)

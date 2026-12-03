@@ -1,33 +1,78 @@
+import grp
 import os
 import pwd
-import grp
-import subprocess
-import socket
-import requests
 import shlex
 import shutil
+import socket
+import subprocess
 import time
+
+import requests
 from database import App, get_apps  # pyright: ignore[reportImplicitRelativeImport]
+from validation import DOMAIN_RE, validate_app_name  # pyright: ignore[reportImplicitRelativeImport]
 
 MISE_PATH = shutil.which("mise") or "/usr/local/bin/mise"
+
+# Runtime state (locks, deploy logs, error flags). Overridable so tests do not
+# touch /tmp.
+STATE_DIR = os.getenv("BMP_STATE_DIR", "/tmp")
+
+
+def lock_path(app_name: str) -> str:
+    return os.path.join(STATE_DIR, f"bmp_deploy_{app_name}.lock")
+
+
+def deploy_log_path(app_name: str) -> str:
+    return os.path.join(STATE_DIR, f"bmp_deploy_logs_{app_name}.log")
+
+
+def deploy_error_path(app_name: str) -> str:
+    return os.path.join(STATE_DIR, f"bmp_deploy_error_{app_name}")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class LockManager:
     lock_file: str
 
-    def __init__(self, app_name: str):
-        self.lock_file = f"/tmp/bmp_deploy_{app_name}.lock"
+    def __init__(self, app_name: str, lock_dir: str | None = None):
+        validate_app_name(app_name)
+        if lock_dir is None:
+            self.lock_file = lock_path(app_name)
+        else:
+            self.lock_file = os.path.join(lock_dir, f"bmp_deploy_{app_name}.lock")
+
+    def _read_owner(self) -> str | None:
+        try:
+            with open(self.lock_file, "r") as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return None
 
     def acquire(self):
         pid_str = str(os.getpid())
-        if os.path.exists(self.lock_file):
-            try:
-                with open(self.lock_file, "r") as f:
-                    if f.read().strip() == pid_str:
-                        return  # Already locked by this process
-            except Exception:
-                pass
-            raise Exception("Deployment already in progress for this app")
+        owner = self._read_owner()
+
+        if owner is not None:
+            if owner == pid_str:
+                return  # Re-entrant for this process (eager acquire + redeploy)
+            if not owner.isdigit() or not _pid_is_alive(int(owner)):
+                # Stale lock left behind by a crashed deploy: clean it up.
+                try:
+                    os.remove(self.lock_file)
+                except FileNotFoundError:
+                    pass
+            else:
+                raise Exception("Deployment already in progress for this app")
+
         try:
             with open(self.lock_file, "x") as f:
                 f.write(pid_str)
@@ -35,8 +80,13 @@ class LockManager:
             raise Exception("Deployment already in progress for this app")
 
     def release(self):
-        if os.path.exists(self.lock_file):
-            os.remove(self.lock_file)
+        # Only the owner may remove the lock; a background task that exits
+        # early must not release another process's deployment.
+        if self._read_owner() == str(os.getpid()):
+            try:
+                os.remove(self.lock_file)
+            except FileNotFoundError:
+                pass
 
     def is_locked(self):
         return os.path.exists(self.lock_file)
@@ -75,6 +125,7 @@ def run_as_user(username: str, command: str, cwd: str) -> str:
 
 
 def create_app_user(name: str, is_static: bool = False):
+    validate_app_name(name)
     try:
         pwd.getpwnam(name)
         # User exists, ensure perms
@@ -106,6 +157,7 @@ def create_app_user(name: str, is_static: bool = False):
 
 
 def remove_app_user(name: str):
+    validate_app_name(name)
     try:
         pwd.getpwnam(name)
         run_command(f"userdel -f -r {name}")
@@ -113,11 +165,11 @@ def remove_app_user(name: str):
         pass  # User doesn't exist
 
 
-def find_available_port() -> int:
+def find_available_port(start_port: int = 8000, end_port: int = 9000) -> int:
     # Get ports currently used by apps in DB
     used_ports = {app.port for app in get_apps() if app.port}
 
-    for port in range(8000, 9000):
+    for port in range(start_port, end_port):
         if port in used_ports:
             continue
 
@@ -159,13 +211,17 @@ def clone_or_pull(app: App) -> str:
         return run_as_user(app.name, "git reset --hard HEAD && git pull", www_path)
 
 
+def build_tool_versions(language_version: str) -> str:
+    # mise expects "node 18" not "node@18" in .tool-versions.
+    # Strip the :static suffix if present.
+    clean_version = language_version.split(":")[0]
+    return clean_version.replace("@", " ")
+
+
 def configure_mise(app: App) -> str:
     www_path = f"/home/{app.name}/www"
-    # mise expects "node 18" not "node@18" in .tool-versions
-    # Strip :static suffix if present
-    clean_version = app.language_version.split(":")[0]
-    version_line = clean_version.replace("@", " ")
-    cmd = f"echo '{version_line}' > .tool-versions"
+    version_line = build_tool_versions(app.language_version)
+    cmd = f"echo {shlex.quote(version_line)} > .tool-versions"
     return run_as_user(app.name, cmd, www_path)
 
 
@@ -191,40 +247,22 @@ def build_app(app: App) -> str:
     return run_as_user(app.name, cmd, www_path)
 
 
-# FUTURE HARDENING: To prevent apps from consuming all system resources, add limits here.
-# e.g., MemoryMax=512M and CPUQuota=50%
-SERVICE_TEMPLATE = """[Unit]
-Description={name}
-
-[Service]
-User={name}
-Group={name}
-WorkingDirectory=/home/{name}/www
-Environment=PORT={port}
-ExecStart={mise_path} exec {language_version} -- {start_command}
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-
-def create_systemd_service(app: App) -> str:
-    service_path = f"/etc/systemd/system/{app.name}.service"
-
+def build_systemd_unit(app: App) -> str:
     clean_version = app.language_version.split(":")[0]
 
     if ":static" in app.language_version:
-        # Static App: Just keep the service alive for status checks
+        # Static App: Just keep the service alive for status checks.
         exec_start = "/usr/bin/sleep infinity"
+        description = f"{app.name} (Static)"
     else:
-        # Standard App: Run the server via Mise
+        # Standard App: Run the server via Mise.
         exec_start = f"{MISE_PATH} exec {clean_version} -- {app.start_command}"
+        description = app.name
 
     # FUTURE HARDENING: To prevent apps from consuming all system resources, add limits here.
     # e.g., MemoryMax=512M and CPUQuota=50%
-    content = f"""[Unit]
-Description={app.name} {'(Static)' if ':static' in app.language_version else ''}
+    return f"""[Unit]
+Description={description}
 
 [Service]
 User={app.name}
@@ -237,6 +275,11 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def create_systemd_service(app: App) -> str:
+    service_path = f"/etc/systemd/system/{app.name}.service"
+    content = build_systemd_unit(app)
 
     with open(service_path, "w") as f:
         f.write(content)
@@ -256,11 +299,12 @@ WantedBy=multi-user.target
 
 
 def remove_systemd_service(name: str):
+    validate_app_name(name)
     service_name = f"{name}.service"
     try:
         run_command(f"systemctl stop {service_name}")
         run_command(f"systemctl disable {service_name}")
-    except:
+    except Exception:
         pass  # Ignore errors if not running
 
     service_path = f"/etc/systemd/system/{service_name}"
@@ -279,7 +323,7 @@ def get_service_status(name: str) -> str:
     if LockManager(name).is_locked():
         return "deploying"
 
-    if os.path.exists(f"/tmp/bmp_deploy_error_{name}"):
+    if os.path.exists(deploy_error_path(name)):
         return "error"
 
     service_name = f"{name}.service"
@@ -299,18 +343,18 @@ def get_service_status(name: str) -> str:
         return "stopped"
 
 
-def update_caddy_config():
-    apps = get_apps()
-
+def build_caddy_config(
+    apps: list[App],
+    statuses: dict[str, str],
+    dashboard_domain: str | None = None,
+    admin_user: str | None = None,
+    admin_pass_hash: str | None = None,
+) -> str:
     # Start with global options
     caddyfile_lines = ["{", "    debug", "}"]
 
     # 1. Add Dashboard Route (if configured)
-    dashboard_domain = os.getenv("DASHBOARD_DOMAIN")
-    admin_user = os.getenv("ADMIN_USER")
-    admin_pass_hash = os.getenv("ADMIN_PASSWORD_HASH")
-
-    if dashboard_domain:
+    if dashboard_domain and DOMAIN_RE.fullmatch(dashboard_domain):
         caddyfile_lines.append(f"{dashboard_domain} {{")
 
         # Add Basic Auth if configured
@@ -327,12 +371,11 @@ def update_caddy_config():
 
     # 2. Add App Routes
     for app in apps:
-        if not app.domain:
+        if not app.domain or not DOMAIN_RE.fullmatch(app.domain):
             continue
 
         # Check status: Only serve if running or deploying (to keep old config during deploy)
-        status = get_service_status(app.name)
-        if status == "stopped":
+        if statuses.get(app.name, "stopped") == "stopped":
             continue
 
         caddyfile_lines.append(f"{app.domain} {{")
@@ -351,7 +394,19 @@ def update_caddy_config():
 
         caddyfile_lines.append("}")
 
-    caddyfile_content = "\n".join(caddyfile_lines)
+    return "\n".join(caddyfile_lines)
+
+
+def update_caddy_config():
+    apps = get_apps()
+    statuses = {app.name: get_service_status(app.name) for app in apps if app.domain}
+    caddyfile_content = build_caddy_config(
+        apps,
+        statuses,
+        dashboard_domain=os.getenv("DASHBOARD_DOMAIN"),
+        admin_user=os.getenv("ADMIN_USER"),
+        admin_pass_hash=os.getenv("ADMIN_PASSWORD_HASH"),
+    )
 
     max_retries = 5
     for attempt in range(max_retries):
@@ -365,7 +420,7 @@ def update_caddy_config():
             return  # Success!
         except Exception as e:
             if attempt < max_retries - 1:
-                print(f"Failed to update Caddy (attempt {attempt+1}/{max_retries}): {e}. Retrying in 1s...")
+                print(f"Failed to update Caddy (attempt {attempt + 1}/{max_retries}): {e}. Retrying in 1s...")
                 time.sleep(1)
             else:
                 raise Exception(f"Failed to update Caddy after {max_retries} attempts: {e}")
@@ -378,8 +433,8 @@ def redeploy_app(app: App) -> str:
     lock = LockManager(app.name)
     lock.acquire()
 
-    log_file = f"/tmp/bmp_deploy_logs_{app.name}.log"
-    error_file = f"/tmp/bmp_deploy_error_{app.name}"
+    log_file = deploy_log_path(app.name)
+    error_file = deploy_error_path(app.name)
 
     # Clear previous logs and errors
     with open(log_file, "w") as f:
@@ -439,6 +494,7 @@ def start_service(name: str):
     """
     Starts the systemd service for the app.
     """
+    validate_app_name(name)
     service_name = f"{name}.service"
     run_command(f"systemctl start {service_name}")
 
@@ -447,5 +503,6 @@ def stop_service(name: str):
     """
     Stops the systemd service for the app.
     """
+    validate_app_name(name)
     service_name = f"{name}.service"
     run_command(f"systemctl stop {service_name}")
