@@ -7,7 +7,7 @@ behind Caddy. A React dashboard handles deploys, logs, and system stats.
 
 No Docker. No Kubernetes. Each app is a normal process on the host.
 
-![Bare Metal PaaS dashboard](docs/dashboard.png)
+![Bare Metal PaaS dashboard](docs/screenshots/01-dashboard.webp)
 
 *The dashboard, with sample applications.*
 
@@ -31,6 +31,16 @@ No Docker. No Kubernetes. Each app is a normal process on the host.
 - **Deletes what it created.** Removing an app stops and disables its service,
   deletes the Linux user and home directory, removes the database row, and
   updates Caddy.
+
+## Screenshots
+
+![Deploying a Python app](docs/screenshots/02-deploy.webp)
+
+*Creating an app from a Git repository and a runtime preset.*
+
+![Application details and runtime logs](docs/screenshots/03-app-details.webp)
+
+*Configuration, the deploy webhook, commands, and live service logs.*
 
 ## How it works
 
